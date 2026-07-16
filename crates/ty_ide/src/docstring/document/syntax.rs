@@ -38,6 +38,17 @@ pub(super) fn is_dotted_identifier(name: &str) -> bool {
     !name.is_empty() && name.split('.').all(is_identifier)
 }
 
+/// Returns whether `name` is a valid reStructuredText role name.
+///
+/// For example, this accepts `py:class` and `external+python:py:class`, but rejects `foo..bar`
+/// and `foo-`.
+pub(in crate::docstring) fn is_rest_role_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .split(['-', '.', '_', '+', ':'])
+            .all(|part| !part.is_empty() && part.chars().all(char::is_alphanumeric))
+}
+
 /// Returns whether `line` starts with a `CommonMark` list-item marker.
 ///
 /// `CommonMark` limits ordered-list markers to nine digits to avoid integer
@@ -58,11 +69,11 @@ pub(in crate::docstring) fn starts_with_markdown_list_item(line: &str) -> bool {
         && matches!(bytes.get(digits + 1), Some(b' ' | b'\t'))
 }
 
-/// Returns whether `text` consists of a complete Markdown code span.
+/// Returns whether `text` is wrapped in a Markdown code span.
 ///
 /// For example, this returns `true` for ``"`value`"`` and `false` for
 /// ``"`value` trailing"``.
-pub(in crate::docstring) fn is_markdown_code_span(text: &str) -> bool {
+pub(in crate::docstring) fn is_wrapped_in_markdown_code_span(text: &str) -> bool {
     let mut fragments = BacktickFragments::new(text);
     let Some(BacktickFragment::Span(_)) = fragments.next() else {
         return false;
@@ -531,8 +542,9 @@ pub(super) fn indentation(line: &str) -> TextSize {
 #[cfg(test)]
 mod tests {
     use super::{
-        BacktickFragment, BacktickFragments, BacktickScanner, TextSize, is_markdown_code_span,
-        split_once_at_top_level_colon, split_trailing_parenthetical,
+        BacktickFragment, BacktickFragments, BacktickScanner, TextSize, is_rest_role_name,
+        is_wrapped_in_markdown_code_span, split_once_at_top_level_colon,
+        split_trailing_parenthetical,
     };
 
     #[test]
@@ -582,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_complete_markdown_code_spans() {
+    fn recognizes_wrapped_markdown_code_spans() {
         for (text, expected) in [
             ("`value`", true),
             ("``value`with:ticks``", true),
@@ -593,7 +605,20 @@ mod tests {
             ("``", false),
             ("value", false),
         ] {
-            assert_eq!(is_markdown_code_span(text), expected, "{text:?}");
+            assert_eq!(is_wrapped_in_markdown_code_span(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn recognizes_rest_role_names() {
+        for (name, expected) in [
+            ("class", true),
+            ("py:class", true),
+            ("external+python:py:class", true),
+            ("étiquette", true),
+            ("foo..bar", false),
+        ] {
+            assert_eq!(is_rest_role_name(name), expected, "{name:?}");
         }
     }
 
