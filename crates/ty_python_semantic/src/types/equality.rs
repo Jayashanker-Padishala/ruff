@@ -9,9 +9,9 @@ use rustc_hash::FxHashSet;
 use crate::{Db, place::PlaceAndQualifiers};
 
 use super::{
-    EnumLiteralType, IntersectionBuilder, KnownBoundMethodType, KnownClass, LiteralValueType,
-    LiteralValueTypeKind, MemberLookupPolicy, Truthiness, Type, TypeVarBoundOrConstraints,
-    UnionBuilder,
+    EnumLiteralType, IntersectionBuilder, KnownBoundMethodType, KnownClass, KnownInstanceType,
+    LiteralValueType, LiteralValueTypeKind, MemberLookupPolicy, Truthiness, Type,
+    TypeVarBoundOrConstraints, UnionBuilder,
     enums::{enum_member_literals, enum_metadata},
 };
 
@@ -146,40 +146,14 @@ pub(super) fn evaluate_type_equality<'db>(
         return Some(right);
     }
 
-    let branch = ComparisonBranch::from(is_positive);
-    let condition_expects_equality =
-        ComparisonOperator::Equality.condition_expects_equality(branch);
-    enum_literal_constraint(
+    evaluate_type_comparison(
         db,
         left,
         right,
+        is_positive,
         ComparisonOperator::Equality,
-        condition_expects_equality,
+        soundness_policy,
     )
-    .or_else(|| {
-        builtin_literal_constraint(
-            db,
-            left,
-            right,
-            ComparisonOperator::Equality,
-            condition_expects_equality,
-        )
-    })
-    .or_else(|| {
-        evaluate_enum_domains(db, left, right, branch, ComparisonOperator::Equality)
-            .and_then(|result| result.constraint(branch))
-    })
-    .or_else(|| {
-        if comparison_domain(db, left, right, ComparisonOperator::Equality)
-            == ComparisonDomain::Known
-        {
-            ComparisonEvaluator::new(db, soundness_policy)
-                .evaluate(left, right, branch, ComparisonOperator::Equality)
-                .constraint(branch)
-        } else {
-            None
-        }
-    })
 }
 
 /// Return a constraint excluding every value known to compare equal to `ty`.
@@ -188,17 +162,11 @@ pub(super) fn equality_exclusion_constraint<'db>(
     ty: Type<'db>,
 ) -> Option<Type<'db>> {
     let ty = ty.resolve_type_alias(db);
-    builtin_literal_constraint(db, ty, ty, ComparisonOperator::Equality, false)
-        .or_else(|| ty.is_single_valued(db).then(|| ty.negate(db)))
-        .or_else(|| {
-            (ComparisonEvaluator::conservative(db).evaluate(
-                ty,
-                ty,
-                ComparisonBranch::Positive,
-                ComparisonOperator::Equality,
-            ) == ComparisonResult::AlwaysTrue)
-                .then(|| ty.negate(db))
-        })
+    builtin_literal_constraint(db, ty, ty, ComparisonOperator::Equality, false).or_else(|| {
+        let mut evaluator = ComparisonEvaluator::conservative(db);
+        all_values_compare_equal(&mut evaluator, ty, ComparisonOperator::Equality)
+            .then(|| ty.negate(db))
+    })
 }
 
 /// Return a constraint for `left` in a branch where `left != right` has the given truthiness.
@@ -243,30 +211,36 @@ pub(super) fn evaluate_type_inequality<'db>(
         return Some(right);
     }
 
-    let branch = ComparisonBranch::from(is_positive);
-    let condition_expects_equality =
-        ComparisonOperator::Inequality.condition_expects_equality(branch);
-    enum_literal_constraint(
+    evaluate_type_comparison(
         db,
         left,
         right,
+        is_positive,
         ComparisonOperator::Inequality,
-        condition_expects_equality,
+        soundness_policy,
     )
-    .or_else(|| {
-        builtin_literal_constraint(
-            db,
-            left,
-            right,
-            ComparisonOperator::Inequality,
-            condition_expects_equality,
-        )
-    })
-    .or_else(|| {
-        ComparisonEvaluator::new(db, soundness_policy)
-            .evaluate(left, right, branch, ComparisonOperator::Inequality)
-            .constraint(branch)
-    })
+}
+
+/// Return a constraint for `left` in the selected branch of an equality or inequality comparison.
+fn evaluate_type_comparison<'db>(
+    db: &'db dyn Db,
+    left: Type<'db>,
+    right: Type<'db>,
+    is_positive: bool,
+    operator: ComparisonOperator,
+    soundness_policy: ComparisonSoundnessPolicy,
+) -> Option<Type<'db>> {
+    let branch = ComparisonBranch::from(is_positive);
+    let condition_expects_equality = operator.condition_expects_equality(branch);
+    enum_literal_constraint(db, left, right, operator, condition_expects_equality)
+        .or_else(|| {
+            builtin_literal_constraint(db, left, right, operator, condition_expects_equality)
+        })
+        .or_else(|| {
+            ComparisonEvaluator::new(db, soundness_policy)
+                .evaluate(left, right, branch, operator)
+                .constraint(branch)
+        })
 }
 
 /// Return the truthiness of `left == right` when it is known for every represented runtime value.
@@ -615,11 +589,37 @@ fn evaluate_comparison_once<'db>(
             Type::KnownBoundMethod(KnownBoundMethodType::FunctionTypeDunderCall(right_function)),
         ) if left_function == right_function => operator.result_from_equality(true),
         (Type::KnownInstance(left_instance), Type::KnownInstance(right_instance))
-            if left_instance == right_instance
-                && left.is_single_valued(db)
-                && operator == ComparisonOperator::Equality =>
+            if left_instance == right_instance && operator == ComparisonOperator::Equality =>
         {
-            ComparisonResult::AlwaysTrue
+            match left_instance {
+                KnownInstanceType::SubscriptedProtocol(_)
+                | KnownInstanceType::SubscriptedGeneric(_)
+                | KnownInstanceType::TypeVar(_)
+                | KnownInstanceType::TypeAliasType(_)
+                | KnownInstanceType::ConstraintSet(_)
+                | KnownInstanceType::GenericContext(_)
+                | KnownInstanceType::Specialization(_)
+                | KnownInstanceType::UnionType(_)
+                | KnownInstanceType::Literal(_)
+                | KnownInstanceType::Annotated(_)
+                | KnownInstanceType::TypeGenericAlias(_)
+                | KnownInstanceType::Callable(_)
+                | KnownInstanceType::LiteralStringAlias(_)
+                | KnownInstanceType::NewType(_)
+                | KnownInstanceType::Sentinel(_)
+                | KnownInstanceType::NamedTupleSpec(_)
+                | KnownInstanceType::Range {
+                    is_non_empty: false,
+                } => ComparisonResult::AlwaysTrue,
+
+                // These calls construct a new runtime object each time, and non-empty ranges can
+                // contain different values despite having the same inferred type.
+                KnownInstanceType::Deprecated(_)
+                | KnownInstanceType::Field(_)
+                | KnownInstanceType::FunctoolsPartial(_)
+                | KnownInstanceType::FunctoolsPartialCall(_)
+                | KnownInstanceType::Range { is_non_empty: true } => ComparisonResult::Ambiguous,
+            }
         }
         (left, right)
             if has_known_identity_comparison_semantics(db, left, operator)
@@ -645,8 +645,39 @@ fn all_values_compare_equal<'db>(
     ty: Type<'db>,
     operator: ComparisonOperator,
 ) -> bool {
-    evaluator.evaluate(ty, ty, ComparisonBranch::Positive, operator)
-        == operator.result_from_equality(true)
+    let db = evaluator.db;
+    let ty = ty.resolve_type_alias(db);
+
+    match ty {
+        // A constrained TypeVar selects one constraint for the entire specialization, so each
+        // alternative can be checked independently without losing that correlation.
+        Type::TypeVar(typevar)
+            if let Some(TypeVarBoundOrConstraints::Constraints(constraints)) =
+                typevar.typevar(db).bound_or_constraints(db) =>
+        {
+            constraints
+                .elements(db)
+                .iter()
+                .all(|constraint| all_values_compare_equal(evaluator, *constraint, operator))
+        }
+        Type::NewTypeInstance(newtype) => {
+            all_values_compare_equal(evaluator, newtype.concrete_base_type(db), operator)
+        }
+        Type::NominalInstance(instance)
+            if !instance.is_singleton(db)
+                && let Some(tuple) = instance.tuple_spec(db)
+                && let Some(tuple) = tuple.as_fixed_length() =>
+        {
+            tuple
+                .all_elements()
+                .iter()
+                .all(|element| all_values_compare_equal(evaluator, *element, operator))
+        }
+        _ => {
+            evaluator.evaluate(ty, ty, ComparisonBranch::Positive, operator)
+                == operator.result_from_equality(true)
+        }
+    }
 }
 
 /// Return whether `ty` is handled by [`builtin_literal_constraint`].
@@ -1274,16 +1305,12 @@ fn compare_literal_to_other<'db>(
         // `int` subclass can compare equal to `1` despite being disjoint from `Literal[1]`.
         Some(_)
             if literal_operand == LiteralOperand::Other
-                && literal_type.is_single_valued(db)
                 && !other.is_disjoint_from(db, literal_type) =>
         {
             ComparisonResult::CanNarrow(literal_type.negate_if(db, !condition_expects_equality))
         }
         Some(_) => ComparisonResult::Ambiguous,
-        None if literal_operand == LiteralOperand::Other
-            && !condition_expects_equality
-            && literal_type.is_single_valued(db) =>
-        {
+        None if literal_operand == LiteralOperand::Other && !condition_expects_equality => {
             ComparisonResult::CanNarrow(literal_type.negate(db))
         }
         None => ComparisonResult::Ambiguous,
@@ -1457,61 +1484,6 @@ impl KnownComparisonSemantics {
             }
         }
         None
-    }
-}
-
-/// Whether the non-target operand has a comparison domain that can safely constrain the target.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-enum ComparisonDomain {
-    /// The operand may use comparison behavior that `ty` does not model.
-    Unknown,
-    /// The operand can be handled by `ty`'s equality-narrowing evaluator.
-    Known,
-}
-
-/// Classify whether `ty` has comparison behavior that can constrain `target`.
-///
-/// Unions only have a known domain if every arm does. Broad nominal types require full dunder
-/// analysis, which is only useful here when it can eliminate an arm from a union target.
-fn comparison_domain<'db>(
-    db: &'db dyn Db,
-    target: Type<'db>,
-    ty: Type<'db>,
-    operator: ComparisonOperator,
-) -> ComparisonDomain {
-    let target = target.resolve_type_alias(db);
-    let ty = ty.resolve_type_alias(db);
-
-    match ty {
-        Type::Union(union) => {
-            if union.elements(db).iter().all(|element| {
-                comparison_domain(db, target, *element, operator) == ComparisonDomain::Known
-            }) {
-                ComparisonDomain::Known
-            } else {
-                ComparisonDomain::Unknown
-            }
-        }
-        Type::LiteralValue(_) | Type::EnumComplement(_) | Type::TypedDict(_) => {
-            ComparisonDomain::Known
-        }
-        Type::Intersection(intersection) if intersection.enum_complement(db).is_some() => {
-            ComparisonDomain::Known
-        }
-        Type::NominalInstance(instance) => {
-            if instance.tuple_spec(db).is_some()
-                || ty.is_singleton(db)
-                || instance.has_known_class(db, KnownClass::Bool)
-                || target.is_union()
-                    && KnownComparisonSemantics::of_type(db, ty, operator).is_some()
-            {
-                ComparisonDomain::Known
-            } else {
-                ComparisonDomain::Unknown
-            }
-        }
-        _ if ty.is_single_valued(db) => ComparisonDomain::Known,
-        _ => ComparisonDomain::Unknown,
     }
 }
 

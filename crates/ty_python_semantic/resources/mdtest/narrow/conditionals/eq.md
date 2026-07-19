@@ -970,6 +970,22 @@ def _(left: Recursive, right: EnumValue):
 
 ## Known built-in equality behavior
 
+Repeated construction of `dataclasses.Field` and `typing_extensions.deprecated` produces distinct
+objects, even when their inferred payloads are identical:
+
+```py
+from dataclasses import dataclass, field
+from typing_extensions import deprecated
+
+@dataclass
+class FieldComparisons:
+    equals: bool = reveal_type(field(default=1) == field(default=1))  # revealed: bool
+    not_equals: bool = reveal_type(field(default=1) != field(default=1))  # revealed: bool
+
+reveal_type(deprecated("gone") == deprecated("gone"))  # revealed: bool
+reveal_type(deprecated("gone") != deprecated("gone"))  # revealed: bool
+```
+
 `bool`, `LiteralString`, `TypedDict`, and final classes that inherit `object.__eq__` have known
 built-in equality behavior. Comparing two values with the same known behavior can therefore
 eliminate disjoint union elements:
@@ -1221,7 +1237,7 @@ def _(x: Literal[1, 2]):
         reveal_type(x)  # revealed: Literal[2]
 ```
 
-## `x != y` where `y` is a single-valued type
+## `x != y` where `y` is a class literal
 
 ```py
 def _(flag: bool):
@@ -1235,7 +1251,7 @@ def _(flag: bool):
         reveal_type(C)  # revealed: <class 'A'>
 ```
 
-## `x != y` where `y` has multiple single-valued options
+## `x != y` where `y` has multiple literal options
 
 ```py
 from typing import Literal
@@ -1266,9 +1282,9 @@ def _(x: Literal[1, 2], y: Y):
         reveal_type(x)  # revealed: Literal[1, 2]
 ```
 
-## `!=` for non-single-valued types
+## `!=` for broad types
 
-Only single-valued types should narrow the type:
+A broad right-hand type cannot narrow `x`:
 
 ```py
 def _(x: int | None, y: int):
@@ -1276,7 +1292,7 @@ def _(x: int | None, y: int):
         reveal_type(x)  # revealed: int | None
 ```
 
-## Mix of single-valued and non-single-valued types
+## Mix of literal and broad types
 
 ```py
 from typing import Literal

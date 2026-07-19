@@ -526,7 +526,7 @@ def unrelated_typevar(x: AlwaysEqual, y: U) -> U:
 ## Direct `not in` conditional
 
 ```py
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, NewType, TypeVar
 
 T = TypeVar("T", Literal[1], Literal[2])
 
@@ -576,6 +576,27 @@ def equality_equivalent_union_slot(
 
 def correlated_typevar(x: T | None, y: T) -> None:
     if x not in (y,):
+        reveal_type(x)  # revealed: None
+
+def empty_tuple_slot(x: tuple[()] | None) -> None:
+    if x not in ((),):
+        reveal_type(x)  # revealed: None
+
+def fixed_tuple_slot(x: tuple[Literal[1], Literal["x"]] | None) -> None:
+    if x not in ((1, "x"),):
+        reveal_type(x)  # revealed: None
+
+def annotated_tuple_slot(
+    x: tuple[Literal[1], Literal["x"]] | None,
+    values: tuple[tuple[Literal[1], Literal["x"]]],
+) -> None:
+    if x not in values:
+        reveal_type(x)  # revealed: None
+
+WrappedTuple = NewType("WrappedTuple", tuple[Literal[1], Literal["x"]])
+
+def newtype_tuple_slot(x: WrappedTuple | None, value: WrappedTuple) -> None:
+    if x not in (value,):
         reveal_type(x)  # revealed: None
 
 def tuple_with_any_slot(x: str | None, missing: Any) -> None:
