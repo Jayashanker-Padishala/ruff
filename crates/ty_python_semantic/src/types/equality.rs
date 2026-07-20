@@ -9,9 +9,9 @@ use rustc_hash::FxHashSet;
 use crate::{Db, place::PlaceAndQualifiers};
 
 use super::{
-    EnumLiteralType, IntersectionBuilder, KnownBoundMethodType, KnownClass, KnownInstanceType,
-    LiteralValueType, LiteralValueTypeKind, MemberLookupPolicy, Truthiness, Type,
-    TypeVarBoundOrConstraints, UnionBuilder,
+    CallArguments, EnumLiteralType, IntersectionBuilder, KnownBoundMethodType, KnownClass,
+    KnownInstanceType, LiteralValueType, LiteralValueTypeKind, MemberLookupPolicy, Truthiness,
+    Type, TypeContext, TypeVarBoundOrConstraints, UnionBuilder,
     enums::{enum_member_literals, enum_metadata},
 };
 
@@ -482,6 +482,18 @@ fn evaluate_comparison_once<'db>(
         }
         (_, Type::Dynamic(_)) => ComparisonResult::Ambiguous,
 
+        // A constrained TypeVar selects one constraint for the entire specialization, so each
+        // alternative can be checked independently without losing that correlation.
+        (Type::TypeVar(left_var), Type::TypeVar(right_var))
+            if left_var == right_var
+                && let Some(TypeVarBoundOrConstraints::Constraints(constraints)) =
+                    left_var.typevar(db).bound_or_constraints(db)
+                && constraints.elements(db).iter().all(|constraint| {
+                    all_values_compare_equal(evaluator, *constraint, operator)
+                }) =>
+        {
+            operator.result_from_equality(true)
+        }
         (Type::TypeVar(var), other) => match var.typevar(db).bound_or_constraints(db) {
             None => ComparisonResult::Ambiguous,
             Some(TypeVarBoundOrConstraints::UpperBound(_)) => {
@@ -570,11 +582,6 @@ fn evaluate_comparison_once<'db>(
         (Type::ModuleLiteral(left_module), Type::ModuleLiteral(right_module)) => {
             operator.result_from_equality(left_module.module(db) == right_module.module(db))
         }
-        (Type::GenericAlias(left_alias), Type::GenericAlias(right_alias))
-            if left_alias == right_alias =>
-        {
-            operator.result_from_equality(true)
-        }
         (Type::WrapperDescriptor(left_descriptor), Type::WrapperDescriptor(right_descriptor))
             if left_descriptor == right_descriptor =>
         {
@@ -601,21 +608,22 @@ fn evaluate_comparison_once<'db>(
                 | KnownInstanceType::Specialization(_)
                 | KnownInstanceType::UnionType(_)
                 | KnownInstanceType::Literal(_)
-                | KnownInstanceType::Annotated(_)
-                | KnownInstanceType::TypeGenericAlias(_)
-                | KnownInstanceType::Callable(_)
-                | KnownInstanceType::LiteralStringAlias(_)
                 | KnownInstanceType::NewType(_)
                 | KnownInstanceType::Sentinel(_)
-                | KnownInstanceType::NamedTupleSpec(_)
                 | KnownInstanceType::Range {
                     is_non_empty: false,
                 } => ComparisonResult::AlwaysTrue,
 
-                // These calls construct a new runtime object each time, and non-empty ranges can
-                // contain different values despite having the same inferred type.
+                // These can construct distinct runtime objects or erase runtime-significant
+                // metadata, and non-empty ranges can contain different values despite having the
+                // same inferred type.
                 KnownInstanceType::Deprecated(_)
                 | KnownInstanceType::Field(_)
+                | KnownInstanceType::Annotated(_)
+                | KnownInstanceType::TypeGenericAlias(_)
+                | KnownInstanceType::Callable(_)
+                | KnownInstanceType::LiteralStringAlias(_)
+                | KnownInstanceType::NamedTupleSpec(_)
                 | KnownInstanceType::FunctoolsPartial(_)
                 | KnownInstanceType::FunctoolsPartialCall(_)
                 | KnownInstanceType::Range { is_non_empty: true } => ComparisonResult::Ambiguous,
@@ -629,7 +637,7 @@ fn evaluate_comparison_once<'db>(
         }
 
         (Type::NominalInstance(left_instance), Type::NominalInstance(right_instance)) => {
-            compare_nominal_instances(db, left_instance, right_instance, operator)
+            compare_nominal_instances(evaluator, left_instance, right_instance, operator)
         }
 
         _ => ComparisonResult::Ambiguous,
@@ -645,39 +653,8 @@ fn all_values_compare_equal<'db>(
     ty: Type<'db>,
     operator: ComparisonOperator,
 ) -> bool {
-    let db = evaluator.db;
-    let ty = ty.resolve_type_alias(db);
-
-    match ty {
-        // A constrained TypeVar selects one constraint for the entire specialization, so each
-        // alternative can be checked independently without losing that correlation.
-        Type::TypeVar(typevar)
-            if let Some(TypeVarBoundOrConstraints::Constraints(constraints)) =
-                typevar.typevar(db).bound_or_constraints(db) =>
-        {
-            constraints
-                .elements(db)
-                .iter()
-                .all(|constraint| all_values_compare_equal(evaluator, *constraint, operator))
-        }
-        Type::NewTypeInstance(newtype) => {
-            all_values_compare_equal(evaluator, newtype.concrete_base_type(db), operator)
-        }
-        Type::NominalInstance(instance)
-            if !instance.is_singleton(db)
-                && let Some(tuple) = instance.tuple_spec(db)
-                && let Some(tuple) = tuple.as_fixed_length() =>
-        {
-            tuple
-                .all_elements()
-                .iter()
-                .all(|element| all_values_compare_equal(evaluator, *element, operator))
-        }
-        _ => {
-            evaluator.evaluate(ty, ty, ComparisonBranch::Positive, operator)
-                == operator.result_from_equality(true)
-        }
-    }
+    evaluator.evaluate(ty, ty, ComparisonBranch::Positive, operator)
+        == operator.result_from_equality(true)
 }
 
 /// Return whether `ty` is handled by [`builtin_literal_constraint`].
@@ -1320,13 +1297,14 @@ fn compare_literal_to_other<'db>(
 /// Compare nominal instances when their inherited comparison implementations are known.
 ///
 /// The result is definite only when the implementations cannot compare equal, or when both types
-/// denote the same singleton.
+/// denote the same singleton, or when their fixed tuple elements have a definite comparison.
 fn compare_nominal_instances<'db>(
-    db: &'db dyn Db,
+    evaluator: &mut ComparisonEvaluator<'db>,
     left_instance: super::NominalInstanceType<'db>,
     right_instance: super::NominalInstanceType<'db>,
     operator: ComparisonOperator,
 ) -> ComparisonResult<'db> {
+    let db = evaluator.db;
     let left = Type::NominalInstance(left_instance);
     let right = Type::NominalInstance(right_instance);
     let Some(left_semantics) = KnownComparisonSemantics::of_type(db, left, operator) else {
@@ -1346,6 +1324,38 @@ fn compare_nominal_instances<'db>(
 
     if left == right && left.is_singleton(db) {
         ComparisonResult::from_bool(operator == ComparisonOperator::Equality)
+    } else if left_semantics == KnownComparisonSemantics::Tuple
+        && let Some(left_tuple) = left_instance.tuple_spec(db)
+        && let Some(right_tuple) = right_instance.tuple_spec(db)
+        && let Some(left_tuple) = left_tuple.as_fixed_length()
+        && let Some(right_tuple) = right_tuple.as_fixed_length()
+    {
+        let left_elements = left_tuple.all_elements();
+        let right_elements = right_tuple.all_elements();
+        if left_elements.len() != right_elements.len() {
+            return operator.result_from_equality(false);
+        }
+
+        let mut all_equal = true;
+        for (&left, &right) in left_elements.iter().zip(right_elements) {
+            // Tuple inequality still finds the first differing element using equality.
+            match evaluator.evaluate(
+                left,
+                right,
+                ComparisonBranch::Positive,
+                ComparisonOperator::Equality,
+            ) {
+                ComparisonResult::AlwaysTrue => {}
+                ComparisonResult::AlwaysFalse => return operator.result_from_equality(false),
+                ComparisonResult::CanNarrow(_) | ComparisonResult::Ambiguous => all_equal = false,
+            }
+        }
+
+        if all_equal {
+            operator.result_from_equality(true)
+        } else {
+            ComparisonResult::Ambiguous
+        }
     } else {
         ComparisonResult::Ambiguous
     }
@@ -1518,14 +1528,36 @@ fn lookup_dunder<'db>(
 
 /// Return the comparison result for two literals when their runtime values determine it.
 ///
-/// This accounts for integer/boolean equality and enum aliases or enum values. `None` means custom
-/// or insufficiently known comparison behavior prevents a definitive result.
+/// This accounts for integer/boolean equality, enum aliases or enum values, and reflexive custom
+/// enum comparison methods with a definite return type. `None` means comparison behavior is
+/// insufficiently known to produce a definitive result.
 fn known_literal_equality<'db>(
     db: &'db dyn Db,
     left: LiteralValueTypeKind<'db>,
     right: LiteralValueTypeKind<'db>,
     operator: ComparisonOperator,
 ) -> Option<bool> {
+    if let (LiteralValueTypeKind::Enum(left_enum), LiteralValueTypeKind::Enum(right_enum)) =
+        (left, right)
+        && same_enum_member(db, left_enum, right_enum)
+        && KnownComparisonSemantics::of_instance(db, left_enum.enum_class_instance(db), operator)
+            .is_none()
+        && let Ok(bindings) = Type::enum_literal(left_enum).try_call_dunder_with_policy(
+            db,
+            operator.dunder(),
+            &mut CallArguments::positional([Type::unknown()]),
+            TypeContext::default(),
+            MemberLookupPolicy::MRO_NO_OBJECT_FALLBACK
+                | MemberLookupPolicy::MRO_NO_INT_OR_STR_LOOKUP,
+        )
+        && let Some(result) = bindings
+            .return_type(db)
+            .as_literal_value()
+            .and_then(LiteralValueType::as_bool)
+    {
+        return Some(result == (operator == ComparisonOperator::Equality));
+    }
+
     match (left, right) {
         (LiteralValueTypeKind::Int(left), LiteralValueTypeKind::Int(right)) => {
             Some(left.as_i64() == right.as_i64())
@@ -1620,4 +1652,51 @@ fn same_enum_member<'db>(
     }
     enum_class_literal.resolve_member(db, left.name(db))
         == enum_class_literal.resolve_member(db, right.name(db))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::equality_truthiness;
+
+    use crate::db::tests::setup_db;
+    use crate::types::class::NamedTupleSpec;
+    use crate::types::constraints::OwnedConstraintSet;
+    use crate::types::{
+        GenericContext, InternedConstraintSet, KnownInstanceType, Truthiness, Type,
+    };
+
+    #[test]
+    fn internal_known_instance_equality() {
+        let db = setup_db();
+        let context = GenericContext::from_typevar_instances(&db, []);
+
+        for (instance, expected) in [
+            (
+                KnownInstanceType::SubscriptedProtocol(context),
+                Truthiness::AlwaysTrue,
+            ),
+            (
+                KnownInstanceType::SubscriptedGeneric(context),
+                Truthiness::AlwaysTrue,
+            ),
+            (
+                KnownInstanceType::ConstraintSet(InternedConstraintSet::new(
+                    &db,
+                    OwnedConstraintSet::always(),
+                )),
+                Truthiness::AlwaysTrue,
+            ),
+            (
+                KnownInstanceType::Specialization(context.identity_specialization(&db)),
+                Truthiness::AlwaysTrue,
+            ),
+            (
+                KnownInstanceType::NamedTupleSpec(NamedTupleSpec::unknown(&db)),
+                Truthiness::Ambiguous,
+            ),
+        ] {
+            let ty = Type::KnownInstance(instance);
+            assert_eq!(equality_truthiness(&db, ty, ty), expected);
+        }
+    }
 }

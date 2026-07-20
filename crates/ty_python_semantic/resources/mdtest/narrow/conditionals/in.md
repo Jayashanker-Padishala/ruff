@@ -526,6 +526,7 @@ def unrelated_typevar(x: AlwaysEqual, y: U) -> U:
 ## Direct `not in` conditional
 
 ```py
+from enum import Enum
 from typing import Any, Literal, NewType, TypeVar
 
 T = TypeVar("T", Literal[1], Literal[2])
@@ -593,9 +594,33 @@ def annotated_tuple_slot(
     if x not in values:
         reveal_type(x)  # revealed: None
 
+# We optimistically assume that an unseen runtime subclass does not override `tuple.__eq__`.
+class OpenTupleSubclass(tuple[Literal[1], Literal["x"]]): ...
+
+def tuple_subclass_slot(x: OpenTupleSubclass | None, value: OpenTupleSubclass) -> None:
+    if x not in (value,):
+        reveal_type(x)  # revealed: None
+
 WrappedTuple = NewType("WrappedTuple", tuple[Literal[1], Literal["x"]])
 
 def newtype_tuple_slot(x: WrappedTuple | None, value: WrappedTuple) -> None:
+    if x not in (value,):
+        reveal_type(x)  # revealed: None
+
+class ReflexiveEnum(Enum):
+    A = 1
+    B = 2
+
+    def __eq__(self, other: object) -> Literal[True]:
+        return True
+
+E = TypeVar("E", Literal[ReflexiveEnum.A], Literal[ReflexiveEnum.B])
+
+def reflexive_enum_literal_slot(x: Literal[ReflexiveEnum.A] | None, value: Literal[ReflexiveEnum.A]) -> None:
+    if x not in (value,):
+        reveal_type(x)  # revealed: None
+
+def reflexive_enum_typevar_slot(x: E | None, value: E) -> None:
     if x not in (value,):
         reveal_type(x)  # revealed: None
 
@@ -619,6 +644,21 @@ def mutable_global_rhs(x: str | None, unavailable: set[str | None]) -> None:
         reveal_type(x)  # revealed: str | None
     else:
         reveal_type(x)  # revealed: str | None
+```
+
+## Recursive tuple slots
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+type Recursive = tuple[Recursive, int]
+
+def recursive_tuple_slot(x: Recursive | None, value: Recursive) -> None:
+    if x not in (value,):
+        reveal_type(x)  # revealed: tuple[Recursive, int] | None
 ```
 
 ## Membership and equality

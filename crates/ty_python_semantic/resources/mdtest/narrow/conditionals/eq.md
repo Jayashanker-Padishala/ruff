@@ -970,6 +970,38 @@ def _(left: Recursive, right: EnumValue):
 
 ## Known built-in equality behavior
 
+Known typing objects with the same inferred identity compare equal to themselves:
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+from functools import partial
+from typing import Literal
+from typing_extensions import Sentinel
+from ty_extensions._internal import generic_context
+
+type Alias = int
+
+class GenericClass[T]: ...
+
+MISSING = Sentinel("MISSING")
+
+reveal_type(Alias == Alias)  # revealed: Literal[True]
+reveal_type(generic_context(GenericClass) == generic_context(GenericClass))  # revealed: Literal[True]
+reveal_type((int | str) == (int | str))  # revealed: Literal[True]
+reveal_type(Literal[1] == Literal[1])  # revealed: Literal[True]
+reveal_type(MISSING == MISSING)  # revealed: Literal[True]
+
+def target(value: int) -> int:
+    return value
+
+# The bound `__call__` methods belong to distinct `partial` objects.
+reveal_type(partial(target, 1).__call__ == partial(target, 1).__call__)  # revealed: bool
+```
+
 Repeated construction of `dataclasses.Field` and `typing_extensions.deprecated` produces distinct
 objects, even when their inferred payloads are identical:
 
@@ -984,6 +1016,24 @@ class FieldComparisons:
 
 reveal_type(deprecated("gone") == deprecated("gone"))  # revealed: bool
 reveal_type(deprecated("gone") != deprecated("gone"))  # revealed: bool
+```
+
+Runtime-significant metadata, spelling, and origin can be erased from inferred type-expression
+objects. Equal inferred payloads therefore do not imply equal runtime objects:
+
+```py
+import builtins
+from collections.abc import Callable as AbcCallable
+from typing import Annotated, Callable, List, Type, TypeAlias
+
+A: TypeAlias = "int"
+B: TypeAlias = "builtins.int"
+
+reveal_type(Annotated[int, "a"] == Annotated[int, "b"])  # revealed: bool
+reveal_type(A == B)  # revealed: bool
+reveal_type(Callable[[int], str] == AbcCallable[[int], str])  # revealed: bool
+reveal_type(List[int] == list[int])  # revealed: bool
+reveal_type(Type[int] == type[int])  # revealed: bool
 ```
 
 `bool`, `LiteralString`, `TypedDict`, and final classes that inherit `object.__eq__` have known
@@ -1443,7 +1493,7 @@ def _(x: Any, y: Any | str):
 
 def _(x: Any):
     if x != list[Any]:
-        reveal_type(x)  # revealed: Any & ~<class 'list[Any]'>
+        reveal_type(x)  # revealed: Any
 
 def _(x: Any, y: SingleIntEnum):
     if x == y:
@@ -1570,6 +1620,64 @@ def _(x: Literal["a", "b"] | tuple[int, int]):
     else:
         # tuple type remains in the else branch
         reveal_type(x)  # revealed: Literal["b"] | tuple[int, int]
+
+class OpenTupleSubclass(tuple[int, int]): ...
+
+def _(x: Literal["a", "b"] | OpenTupleSubclass):
+    if x == "a":
+        reveal_type(x)  # revealed: Literal["a"]
+    else:
+        reveal_type(x)  # revealed: Literal["b"] | OpenTupleSubclass
+```
+
+Fixed-length tuples compare corresponding elements using equality, so distinct inferred element
+types can still make the result definite. Different lengths cannot compare equal:
+
+```py
+from typing import Final, Literal
+
+class TupleValues:
+    TRUE: Final = (True,)
+    LONGER: Final = (True, 0)
+
+def equivalent_tuple_pattern(value: tuple[Literal[1]]) -> int:
+    match value:
+        case TupleValues.TRUE:
+            return 1
+
+def different_length_tuple_pattern(value: tuple[Literal[1]]) -> None:
+    match value:
+        case TupleValues.LONGER:
+            reveal_type(value)  # revealed: Never
+```
+
+Custom enum comparison methods with definite return types determine equality and inequality
+independently:
+
+```py
+from enum import Enum
+from typing import Any, Literal
+
+class AlwaysEqualEnum(Enum):
+    A = 1
+    B = 2
+
+    def __eq__(self, other: object) -> Literal[True]:
+        return True
+
+class NeverUnequalEnum(Enum):
+    A = 1
+    B = 2
+
+    def __ne__(self, other: object) -> Literal[False]:
+        return False
+
+reveal_type(AlwaysEqualEnum.A == AlwaysEqualEnum.B)  # revealed: Literal[True]
+reveal_type(NeverUnequalEnum.A != NeverUnequalEnum.B)  # revealed: Literal[False]
+
+def never_unequal_narrowing(x: Any, value: Literal[NeverUnequalEnum.A]) -> None:
+    if x != value:
+        reveal_type(x)  # revealed: Any & ~Literal[NeverUnequalEnum.A]
 ```
 
 ## Narrowing tagged unions of nominal classes by attribute

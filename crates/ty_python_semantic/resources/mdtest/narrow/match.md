@@ -2886,7 +2886,7 @@ def _(value: FinalPatternInt):
 ```
 
 Some precisely modeled objects compare equal to themselves, so an equivalent value pattern is
-exhaustive:
+exhaustive. Generic aliases may erase a runtime-significant origin, so they remain ambiguous:
 
 ```py
 from types import FunctionType
@@ -2900,7 +2900,7 @@ class ReflexivePatternValues:
     TYPE_VAR = T
     NEW_TYPE = UserId
 
-def generic_alias_value_pattern() -> int:
+def generic_alias_value_pattern() -> int | None:
     match list[int]:
         case ReflexivePatternValues.LIST_INT:
             return 1
