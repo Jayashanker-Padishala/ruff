@@ -86,8 +86,8 @@ def non_empty_first(flag: bool) -> None:
         reveal_type(value)  # revealed: range
 ```
 
-Empty ranges all compare equal, but non-empty ranges with the same type refinement may contain
-different values:
+Ranges use their nominal-instance comparison behavior, since the type refinement does not preserve
+all runtime-significant values:
 
 ```py
 empty_left = range(0)
@@ -96,7 +96,9 @@ empty_right = range(1, 1)
 if empty_left == empty_right:
     reveal_type(empty_left)  # revealed: range
 else:
-    reveal_type(empty_left)  # revealed: Never
+    reveal_type(empty_left)  # revealed: range
+
+reveal_type(empty_left != empty_right)  # revealed: bool
 
 non_empty_left = range(1)
 non_empty_right = range(2)

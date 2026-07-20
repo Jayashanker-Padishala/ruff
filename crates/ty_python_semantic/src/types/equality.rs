@@ -10,8 +10,8 @@ use crate::{Db, place::PlaceAndQualifiers};
 
 use super::{
     CallArguments, EnumLiteralType, IntersectionBuilder, KnownBoundMethodType, KnownClass,
-    KnownInstanceType, LiteralValueType, LiteralValueTypeKind, MemberLookupPolicy, Truthiness,
-    Type, TypeContext, TypeVarBoundOrConstraints, UnionBuilder,
+    LiteralValueType, LiteralValueTypeKind, MemberLookupPolicy, Truthiness, Type, TypeContext,
+    TypeVarBoundOrConstraints, UnionBuilder,
     enums::{enum_member_literals, enum_metadata},
 };
 
@@ -130,22 +130,6 @@ pub(super) fn evaluate_type_equality<'db>(
     is_positive: bool,
     soundness_policy: ComparisonSoundnessPolicy,
 ) -> Option<Type<'db>> {
-    let right = right.resolve_type_alias(db);
-
-    // Preserve the shared specialization of a constrained TypeVar. Expanding the TypeVar before
-    // comparing it with `left` would lose the correlation with other occurrences in the function.
-    if is_positive
-        && let Type::TypeVar(typevar) = right
-        && let Some(TypeVarBoundOrConstraints::Constraints(constraints)) =
-            typevar.typevar(db).bound_or_constraints(db)
-        && constraints.elements(db).iter().all(|constraint| {
-            evaluate_type_equality(db, left, *constraint, true, soundness_policy)
-                .is_some_and(|narrowed| narrowed.is_equivalent_to(db, *constraint))
-        })
-    {
-        return Some(right);
-    }
-
     evaluate_type_comparison(
         db,
         left,
@@ -196,21 +180,6 @@ pub(super) fn evaluate_type_inequality<'db>(
     is_positive: bool,
     soundness_policy: ComparisonSoundnessPolicy,
 ) -> Option<Type<'db>> {
-    let right = right.resolve_type_alias(db);
-
-    // Preserve the shared specialization of a constrained TypeVar when `left != right` is false.
-    if !is_positive
-        && let Type::TypeVar(typevar) = right
-        && let Some(TypeVarBoundOrConstraints::Constraints(constraints)) =
-            typevar.typevar(db).bound_or_constraints(db)
-        && constraints.elements(db).iter().all(|constraint| {
-            evaluate_type_inequality(db, left, *constraint, false, soundness_policy)
-                .is_some_and(|narrowed| narrowed.is_equivalent_to(db, *constraint))
-        })
-    {
-        return Some(right);
-    }
-
     evaluate_type_comparison(
         db,
         left,
@@ -230,8 +199,33 @@ fn evaluate_type_comparison<'db>(
     operator: ComparisonOperator,
     soundness_policy: ComparisonSoundnessPolicy,
 ) -> Option<Type<'db>> {
+    let right = right.resolve_type_alias(db);
     let branch = ComparisonBranch::from(is_positive);
     let condition_expects_equality = operator.condition_expects_equality(branch);
+
+    // Preserve the shared specialization of a constrained TypeVar. Expanding it before comparing
+    // with `left` would lose the correlation with other occurrences in the function.
+    if condition_expects_equality
+        && let Type::TypeVar(typevar) = right
+        && let Some(TypeVarBoundOrConstraints::Constraints(constraints)) =
+            typevar.typevar(db).bound_or_constraints(db)
+        && constraints.elements(db).iter().all(|constraint| {
+            evaluate_type_comparison(
+                db,
+                left,
+                *constraint,
+                is_positive,
+                operator,
+                soundness_policy,
+            )
+            .is_some_and(|narrowed| {
+                equality_truthiness(db, narrowed, *constraint) == Truthiness::AlwaysTrue
+            })
+        })
+    {
+        return Some(right);
+    }
+
     enum_literal_constraint(db, left, right, operator, condition_expects_equality)
         .or_else(|| {
             builtin_literal_constraint(db, left, right, operator, condition_expects_equality)
@@ -263,6 +257,19 @@ pub(super) fn inequality_truthiness<'db>(
     right: Type<'db>,
 ) -> Truthiness {
     comparison_truthiness(db, left, right, ComparisonOperator::Inequality)
+}
+
+/// Return the truthiness of an equality comparison between two tuple elements.
+///
+/// Tuple comparisons check element identity before calling `__eq__`, so a definite element result
+/// is useful only when it remains valid in the presence of that identity shortcut.
+pub(super) fn tuple_element_equality_truthiness<'db>(
+    db: &'db dyn Db,
+    left: Type<'db>,
+    right: Type<'db>,
+) -> Truthiness {
+    let mut evaluator = ComparisonEvaluator::for_truthiness(db);
+    evaluate_tuple_element_equality(&mut evaluator, left, right)
 }
 
 fn comparison_truthiness<'db>(
@@ -485,7 +492,7 @@ fn evaluate_comparison_once<'db>(
         // A constrained TypeVar selects one constraint for the entire specialization, so each
         // alternative can be checked independently without losing that correlation.
         (Type::TypeVar(left_var), Type::TypeVar(right_var))
-            if left_var == right_var
+            if left_var.is_same_typevar_as(db, right_var)
                 && let Some(TypeVarBoundOrConstraints::Constraints(constraints)) =
                     left_var.typevar(db).bound_or_constraints(db)
                 && constraints.elements(db).iter().all(|constraint| {
@@ -595,40 +602,6 @@ fn evaluate_comparison_once<'db>(
             Type::KnownBoundMethod(KnownBoundMethodType::FunctionTypeDunderCall(left_function)),
             Type::KnownBoundMethod(KnownBoundMethodType::FunctionTypeDunderCall(right_function)),
         ) if left_function == right_function => operator.result_from_equality(true),
-        (Type::KnownInstance(left_instance), Type::KnownInstance(right_instance))
-            if left_instance == right_instance && operator == ComparisonOperator::Equality =>
-        {
-            match left_instance {
-                KnownInstanceType::SubscriptedProtocol(_)
-                | KnownInstanceType::SubscriptedGeneric(_)
-                | KnownInstanceType::TypeVar(_)
-                | KnownInstanceType::TypeAliasType(_)
-                | KnownInstanceType::ConstraintSet(_)
-                | KnownInstanceType::GenericContext(_)
-                | KnownInstanceType::Specialization(_)
-                | KnownInstanceType::UnionType(_)
-                | KnownInstanceType::Literal(_)
-                | KnownInstanceType::NewType(_)
-                | KnownInstanceType::Sentinel(_)
-                | KnownInstanceType::Range {
-                    is_non_empty: false,
-                } => ComparisonResult::AlwaysTrue,
-
-                // These can construct distinct runtime objects or erase runtime-significant
-                // metadata, and non-empty ranges can contain different values despite having the
-                // same inferred type.
-                KnownInstanceType::Deprecated(_)
-                | KnownInstanceType::Field(_)
-                | KnownInstanceType::Annotated(_)
-                | KnownInstanceType::TypeGenericAlias(_)
-                | KnownInstanceType::Callable(_)
-                | KnownInstanceType::LiteralStringAlias(_)
-                | KnownInstanceType::NamedTupleSpec(_)
-                | KnownInstanceType::FunctoolsPartial(_)
-                | KnownInstanceType::FunctoolsPartialCall(_)
-                | KnownInstanceType::Range { is_non_empty: true } => ComparisonResult::Ambiguous,
-            }
-        }
         (left, right)
             if has_known_identity_comparison_semantics(db, left, operator)
                 && has_known_identity_comparison_semantics(db, right, operator) =>
@@ -1272,6 +1245,9 @@ fn compare_literal_to_other<'db>(
         Some(other_semantics) if literal_semantics != other_semantics => {
             ComparisonResult::from_bool(operator == ComparisonOperator::Inequality)
         }
+        // Object equality compares identity. `NewType` operands are evaluated using their concrete
+        // base before reaching this arm, so erased identities cannot make these types appear
+        // disjoint here.
         Some(KnownComparisonSemantics::Object)
             if literal_semantics == KnownComparisonSemantics::Object
                 && other.is_disjoint_from(db, literal_type) =>
@@ -1338,16 +1314,10 @@ fn compare_nominal_instances<'db>(
 
         let mut all_equal = true;
         for (&left, &right) in left_elements.iter().zip(right_elements) {
-            // Tuple inequality still finds the first differing element using equality.
-            match evaluator.evaluate(
-                left,
-                right,
-                ComparisonBranch::Positive,
-                ComparisonOperator::Equality,
-            ) {
-                ComparisonResult::AlwaysTrue => {}
-                ComparisonResult::AlwaysFalse => return operator.result_from_equality(false),
-                ComparisonResult::CanNarrow(_) | ComparisonResult::Ambiguous => all_equal = false,
+            match evaluate_tuple_element_equality(evaluator, left, right) {
+                Truthiness::AlwaysTrue => {}
+                Truthiness::AlwaysFalse => return operator.result_from_equality(false),
+                Truthiness::Ambiguous => all_equal = false,
             }
         }
 
@@ -1358,6 +1328,44 @@ fn compare_nominal_instances<'db>(
         }
     } else {
         ComparisonResult::Ambiguous
+    }
+}
+
+fn evaluate_tuple_element_equality<'db>(
+    evaluator: &mut ComparisonEvaluator<'db>,
+    left: Type<'db>,
+    right: Type<'db>,
+) -> Truthiness {
+    let db = evaluator.db;
+
+    if left == right && left.is_singleton(db) {
+        return Truthiness::AlwaysTrue;
+    }
+
+    match evaluator.evaluate(
+        left,
+        right,
+        ComparisonBranch::Positive,
+        ComparisonOperator::Equality,
+    ) {
+        ComparisonResult::AlwaysTrue
+            if [left, right]
+                .into_iter()
+                .all(|ty| ty.is_singleton(db) || has_reflexive_equality_semantics(db, ty)) =>
+        {
+            Truthiness::AlwaysTrue
+        }
+        // Known comparison semantics are reflexive, so a false result rules out shared runtime
+        // identity. Static disjointness alone is insufficient because `NewType` and similar
+        // wrappers can erase their distinction at runtime.
+        ComparisonResult::AlwaysFalse
+            if [left, right]
+                .into_iter()
+                .all(|ty| has_reflexive_equality_semantics(db, ty)) =>
+        {
+            Truthiness::AlwaysFalse
+        }
+        _ => Truthiness::Ambiguous,
     }
 }
 
@@ -1474,10 +1482,15 @@ impl KnownComparisonSemantics {
         let dunder = lookup_dunder(db, class, operator.dunder());
 
         if dunder.place.is_undefined() {
-            if operator == ComparisonOperator::Inequality
-                && !lookup_dunder(db, class, "__eq__").place.is_undefined()
-            {
-                return None;
+            if operator == ComparisonOperator::Inequality {
+                let equality = lookup_dunder(db, class, "__eq__");
+                // `tuple.__ne__` delegates to its builtin equality implementation.
+                if equality == lookup_dunder(db, KnownClass::Tuple.to_class_literal(db), "__eq__") {
+                    return Some(Self::Tuple);
+                }
+                if !equality.place.is_undefined() {
+                    return None;
+                }
             }
             return Some(Self::Object);
         }
@@ -1497,6 +1510,11 @@ impl KnownComparisonSemantics {
     }
 }
 
+/// Return whether equality on `ty` is reflexive and therefore rules out shared identity when false.
+fn has_reflexive_equality_semantics<'db>(db: &'db dyn Db, ty: Type<'db>) -> bool {
+    KnownComparisonSemantics::of_type(db, ty, ComparisonOperator::Equality).is_some()
+}
+
 /// Return whether `ty` is a singleton whose comparison uses object identity semantics.
 fn has_known_identity_comparison_semantics<'db>(
     db: &'db dyn Db,
@@ -1504,7 +1522,7 @@ fn has_known_identity_comparison_semantics<'db>(
     operator: ComparisonOperator,
 ) -> bool {
     match ty {
-        Type::FunctionLiteral(_) | Type::ModuleLiteral(_) | Type::SpecialForm(_) => true,
+        Type::FunctionLiteral(_) | Type::ModuleLiteral(_) => true,
         Type::ClassLiteral(class) => {
             KnownComparisonSemantics::of_instance(db, class.metaclass_instance_type(db), operator)
                 == Some(KnownComparisonSemantics::Object)
@@ -1652,51 +1670,4 @@ fn same_enum_member<'db>(
     }
     enum_class_literal.resolve_member(db, left.name(db))
         == enum_class_literal.resolve_member(db, right.name(db))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::equality_truthiness;
-
-    use crate::db::tests::setup_db;
-    use crate::types::class::NamedTupleSpec;
-    use crate::types::constraints::OwnedConstraintSet;
-    use crate::types::{
-        GenericContext, InternedConstraintSet, KnownInstanceType, Truthiness, Type,
-    };
-
-    #[test]
-    fn internal_known_instance_equality() {
-        let db = setup_db();
-        let context = GenericContext::from_typevar_instances(&db, []);
-
-        for (instance, expected) in [
-            (
-                KnownInstanceType::SubscriptedProtocol(context),
-                Truthiness::AlwaysTrue,
-            ),
-            (
-                KnownInstanceType::SubscriptedGeneric(context),
-                Truthiness::AlwaysTrue,
-            ),
-            (
-                KnownInstanceType::ConstraintSet(InternedConstraintSet::new(
-                    &db,
-                    OwnedConstraintSet::always(),
-                )),
-                Truthiness::AlwaysTrue,
-            ),
-            (
-                KnownInstanceType::Specialization(context.identity_specialization(&db)),
-                Truthiness::AlwaysTrue,
-            ),
-            (
-                KnownInstanceType::NamedTupleSpec(NamedTupleSpec::unknown(&db)),
-                Truthiness::Ambiguous,
-            ),
-        ] {
-            let ty = Type::KnownInstance(instance);
-            assert_eq!(equality_truthiness(&db, ty, ty), expected);
-        }
-    }
 }

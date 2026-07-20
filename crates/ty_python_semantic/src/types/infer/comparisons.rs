@@ -7,7 +7,9 @@ use crate::types::call::{CallArguments, CallDunderError};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::context::InferContext;
 use crate::types::cyclic::CycleDetector;
-use crate::types::equality::{equality_truthiness, inequality_truthiness};
+use crate::types::equality::{
+    equality_truthiness, inequality_truthiness, tuple_element_equality_truthiness,
+};
 use crate::types::tuple::TupleSpec;
 use crate::types::{
     DynamicType, IntersectionBuilder, IntersectionType, KnownClass, KnownInstanceType,
@@ -178,6 +180,30 @@ pub(super) fn infer_binary_type_comparison<'db>(
         _ => Truthiness::Ambiguous,
     };
     if comparison_truthiness != Truthiness::Ambiguous {
+        let tuple_operator = match op {
+            ast::CmpOp::Eq => Some(RichCompareOperator::Eq),
+            ast::CmpOp::NotEq => Some(RichCompareOperator::Ne),
+            _ => None,
+        };
+        if let Some(tuple_operator) = tuple_operator
+            && let (Type::NominalInstance(left_instance), Type::NominalInstance(right_instance)) =
+                (left, right)
+            && let Some(left_tuple) = left_instance.tuple_spec(db)
+            && let Some(right_tuple) = right_instance.tuple_spec(db)
+        {
+            // Tuple equality coerces each element comparison to `bool`. Preserve those diagnostics
+            // even when equality reasoning has already made the overall result definite.
+            visitor.visit(db, (left, op, right), || {
+                infer_tuple_rich_comparison(
+                    context,
+                    &left_tuple,
+                    tuple_operator,
+                    &right_tuple,
+                    range,
+                    visitor,
+                )
+            })?;
+        }
         return Ok(Type::from_truthiness(db, comparison_truthiness));
     }
 
@@ -590,8 +616,7 @@ pub(super) fn infer_binary_type_comparison<'db>(
             let constraints = ConstraintSetBuilder::new();
             let left = constraints.load(db, left.constraints(db));
             let right = constraints.load(db, right.constraints(db));
-            let result = left.iff(db, &constraints, right);
-            let equivalent = result.is_always_satisfied(db);
+            let equivalent = left.iff(db, &constraints, right).is_always_satisfied(db);
             match op {
                 ast::CmpOp::Eq => Some(Ok(Type::bool_literal(equivalent))),
                 ast::CmpOp::NotEq => Some(Ok(Type::bool_literal(!equivalent))),
@@ -1005,12 +1030,15 @@ fn infer_tuple_rich_comparison<'db>(
                 )
                 .expect("infer_binary_type_comparison should never return None for `CmpOp::Eq`");
 
-                match pairwise_eq_result.try_bool(db).unwrap_or_else(|err| {
+                if let Err(err) = pairwise_eq_result.try_bool(db) {
                     // TODO: We should, whenever possible, pass the range of the left and right elements
                     //   instead of the range of the whole tuple.
                     err.report_diagnostic(context, range);
-                    err.fallback_truthiness()
-                }) {
+                }
+
+                let eq_truthiness = tuple_element_equality_truthiness(db, l_ty, r_ty);
+
+                match eq_truthiness {
                     // - AlwaysTrue : Continue to the next pair for lexicographic comparison
                     Truthiness::AlwaysTrue => continue,
                     // - AlwaysFalse:
@@ -1033,7 +1061,8 @@ fn infer_tuple_rich_comparison<'db>(
                                 range,
                                 visitor,
                             )?,
-                            // For `==` and `!=`, we already figure out the result from `pairwise_eq_result`
+                            // For `==` and `!=`, the equality evaluator has already determined
+                            // that these elements may differ.
                             // NOTE: The CPython implementation does not account for non-boolean return types
                             // or cases where `!=` is not the negation of `==`, we also do not consider these cases.
                             RichCompareOperator::Eq => Type::bool_literal(false),
