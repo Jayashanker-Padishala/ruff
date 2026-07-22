@@ -1747,8 +1747,8 @@ reveal_type(AlwaysEqualEnum.A == AlwaysEqualEnum.B)  # revealed: Literal[True]
 reveal_type(NeverUnequalEnum.A != NeverUnequalEnum.B)  # revealed: Literal[False]
 
 def tuple_with_custom_equality(left: AlwaysEqualEnum, right: AlwaysEqualEnum) -> None:
-    reveal_type((left,) == (right,))  # revealed: bool
-    reveal_type((left,) != (right,))  # revealed: bool
+    reveal_type((left,) == (right,))  # revealed: Literal[True]
+    reveal_type((left,) != (right,))  # revealed: Literal[False]
 
 def never_unequal_narrowing(x: Any, value: Literal[NeverUnequalEnum.A]) -> None:
     if x != value:

@@ -7,9 +7,7 @@ use crate::types::call::{CallArguments, CallDunderError};
 use crate::types::constraints::ConstraintSetBuilder;
 use crate::types::context::InferContext;
 use crate::types::cyclic::CycleDetector;
-use crate::types::equality::{
-    equality_truthiness, inequality_truthiness, tuple_element_equality_truthiness,
-};
+use crate::types::equality::{TupleEqualityEvaluator, equality_truthiness, inequality_truthiness};
 use crate::types::tuple::TupleSpec;
 use crate::types::{
     DynamicType, IntersectionBuilder, IntersectionType, KnownClass, KnownInstanceType,
@@ -58,6 +56,18 @@ impl From<RichCompareOperator> for ast::CmpOp {
 }
 
 impl RichCompareOperator {
+    const fn from_cmp_op(op: ast::CmpOp) -> Option<Self> {
+        match op {
+            ast::CmpOp::Eq => Some(Self::Eq),
+            ast::CmpOp::NotEq => Some(Self::Ne),
+            ast::CmpOp::Lt => Some(Self::Lt),
+            ast::CmpOp::LtE => Some(Self::Le),
+            ast::CmpOp::Gt => Some(Self::Gt),
+            ast::CmpOp::GtE => Some(Self::Ge),
+            ast::CmpOp::In | ast::CmpOp::NotIn | ast::CmpOp::Is | ast::CmpOp::IsNot => None,
+        }
+    }
+
     #[must_use]
     const fn dunder(self) -> &'static str {
         match self {
@@ -174,36 +184,73 @@ pub(super) fn infer_binary_type_comparison<'db>(
         }
     };
 
+    if let Some(rich_op) = RichCompareOperator::from_cmp_op(op)
+        && let (Type::NominalInstance(left_instance), Type::NominalInstance(right_instance)) =
+            (left, right)
+        && let Some(left_tuple) = left_instance.tuple_spec(db)
+        && let Some(right_tuple) = right_instance.tuple_spec(db)
+    {
+        return visitor.visit(db, (left, op, right), || {
+            infer_tuple_rich_comparison(context, &left_tuple, rich_op, &right_tuple, range, visitor)
+        });
+    }
+
+    if matches!(op, ast::CmpOp::In | ast::CmpOp::NotIn)
+        && let (Type::NominalInstance(left_instance), Type::NominalInstance(right_instance)) =
+            (left, right)
+        && left_instance.tuple_spec(db).is_some()
+        && let Some(right_tuple) = right_instance.tuple_spec(db)
+    {
+        let mut any_eq = false;
+        let mut any_ambiguous = false;
+
+        for ty in right_tuple.iter_element_types(db) {
+            let eq_result =
+                infer_binary_type_comparison(context, left, ast::CmpOp::Eq, ty, range, visitor)
+                    .expect(
+                        "infer_binary_type_comparison should never return None for `CmpOp::Eq`",
+                    );
+
+            match eq_result {
+                todo @ Type::Dynamic(DynamicType::Todo(_)) => return Ok(todo),
+                // It's okay to ignore errors here because Python doesn't call `__bool__`
+                // for different union variants. Instead, this is just for us to
+                // evaluate a possibly truthy value to `false` or `true`.
+                ty => match ty.bool(db) {
+                    Truthiness::AlwaysTrue => any_eq = true,
+                    Truthiness::AlwaysFalse => (),
+                    Truthiness::Ambiguous => any_ambiguous = true,
+                },
+            }
+        }
+
+        return Ok(if any_eq {
+            Type::bool_literal(op.is_in())
+        } else if !any_ambiguous {
+            Type::bool_literal(op.is_not_in())
+        } else {
+            KnownClass::Bool.to_instance(db)
+        });
+    }
+
+    if matches!(op, ast::CmpOp::Is | ast::CmpOp::IsNot)
+        && let (Type::NominalInstance(left_instance), Type::NominalInstance(right_instance)) =
+            (left, right)
+        && left_instance.tuple_spec(db).is_some()
+        && right_instance.tuple_spec(db).is_some()
+    {
+        return Ok(match equality_truthiness(db, left, right) {
+            Truthiness::AlwaysFalse => Type::bool_literal(op.is_is_not()),
+            Truthiness::AlwaysTrue | Truthiness::Ambiguous => KnownClass::Bool.to_instance(db),
+        });
+    }
+
     let comparison_truthiness = match op {
         ast::CmpOp::Eq => equality_truthiness(db, left, right),
         ast::CmpOp::NotEq => inequality_truthiness(db, left, right),
         _ => Truthiness::Ambiguous,
     };
     if comparison_truthiness != Truthiness::Ambiguous {
-        let tuple_operator = match op {
-            ast::CmpOp::Eq => Some(RichCompareOperator::Eq),
-            ast::CmpOp::NotEq => Some(RichCompareOperator::Ne),
-            _ => None,
-        };
-        if let Some(tuple_operator) = tuple_operator
-            && let (Type::NominalInstance(left_instance), Type::NominalInstance(right_instance)) =
-                (left, right)
-            && let Some(left_tuple) = left_instance.tuple_spec(db)
-            && let Some(right_tuple) = right_instance.tuple_spec(db)
-        {
-            // Tuple equality coerces each element comparison to `bool`. Preserve those diagnostics
-            // even when equality reasoning has already made the overall result definite.
-            visitor.visit(db, (left, op, right), || {
-                infer_tuple_rich_comparison(
-                    context,
-                    &left_tuple,
-                    tuple_operator,
-                    &right_tuple,
-                    range,
-                    visitor,
-                )
-            })?;
-        }
         return Ok(Type::from_truthiness(db, comparison_truthiness));
     }
 
@@ -624,86 +671,6 @@ pub(super) fn infer_binary_type_comparison<'db>(
             }
         }
 
-        (Type::NominalInstance(nominal1), Type::NominalInstance(nominal2))
-            if let Some(lhs_tuple) = nominal1.tuple_spec(db)
-                && let Some(rhs_tuple) = nominal2.tuple_spec(db) =>
-        {
-            let tuple_rich_comparison = |rich_op| {
-                visitor.visit(db, (left, op, right), || {
-                    infer_tuple_rich_comparison(
-                        context, &lhs_tuple, rich_op, &rhs_tuple, range, visitor,
-                    )
-                })
-            };
-
-            let result = match op {
-                ast::CmpOp::Eq => tuple_rich_comparison(RichCompareOperator::Eq),
-                ast::CmpOp::NotEq => tuple_rich_comparison(RichCompareOperator::Ne),
-                ast::CmpOp::Lt => tuple_rich_comparison(RichCompareOperator::Lt),
-                ast::CmpOp::LtE => tuple_rich_comparison(RichCompareOperator::Le),
-                ast::CmpOp::Gt => tuple_rich_comparison(RichCompareOperator::Gt),
-                ast::CmpOp::GtE => tuple_rich_comparison(RichCompareOperator::Ge),
-                ast::CmpOp::In | ast::CmpOp::NotIn => {
-                    let mut any_eq = false;
-                    let mut any_ambiguous = false;
-
-                    for ty in rhs_tuple.iter_element_types(db) {
-                        let eq_result = infer_binary_type_comparison(
-                            context,
-                            left,
-                            ast::CmpOp::Eq,
-                            ty,
-                            range,
-                            visitor,
-                        )
-                        .expect(
-                            "infer_binary_type_comparison should never return None for `CmpOp::Eq`",
-                        );
-
-                        match eq_result {
-                            todo @ Type::Dynamic(DynamicType::Todo(_)) => return Ok(todo),
-                            // It's okay to ignore errors here because Python doesn't call `__bool__`
-                            // for different union variants. Instead, this is just for us to
-                            // evaluate a possibly truthy value to `false` or `true`.
-                            ty => match ty.bool(db) {
-                                Truthiness::AlwaysTrue => any_eq = true,
-                                Truthiness::AlwaysFalse => (),
-                                Truthiness::Ambiguous => any_ambiguous = true,
-                            },
-                        }
-                    }
-
-                    if any_eq {
-                        Ok(Type::bool_literal(op.is_in()))
-                    } else if !any_ambiguous {
-                        Ok(Type::bool_literal(op.is_not_in()))
-                    } else {
-                        Ok(KnownClass::Bool.to_instance(db))
-                    }
-                }
-                ast::CmpOp::Is | ast::CmpOp::IsNot => {
-                    // - `[ast::CmpOp::Is]`: returns `false` if the elements are definitely unequal, otherwise `bool`
-                    // - `[ast::CmpOp::IsNot]`: returns `true` if the elements are definitely unequal, otherwise `bool`
-                    let eq_result = tuple_rich_comparison(RichCompareOperator::Eq).expect(
-                        "infer_binary_type_comparison should never return None for `CmpOp::Eq`",
-                    );
-
-                    Ok(match eq_result {
-                        todo @ Type::Dynamic(DynamicType::Todo(_)) => todo,
-                        // It's okay to ignore errors here because Python doesn't call `__bool__`
-                        // for `is` and `is not` comparisons. This is an implementation detail
-                        // for how we determine the truthiness of a type.
-                        ty => match ty.bool(db) {
-                            Truthiness::AlwaysFalse => Type::bool_literal(op.is_is_not()),
-                            _ => KnownClass::Bool.to_instance(db),
-                        },
-                    })
-                }
-            };
-
-            Some(result)
-        }
-
         _ => None,
     };
 
@@ -1018,6 +985,7 @@ fn infer_tuple_rich_comparison<'db>(
             let right_iter = right.iter_all_elements();
 
             let mut builder = UnionBuilder::new(db);
+            let mut equality = TupleEqualityEvaluator::new(db);
 
             for (l_ty, r_ty) in left_iter.zip(right_iter) {
                 let pairwise_eq_result = infer_binary_type_comparison(
@@ -1030,13 +998,14 @@ fn infer_tuple_rich_comparison<'db>(
                 )
                 .expect("infer_binary_type_comparison should never return None for `CmpOp::Eq`");
 
-                if let Err(err) = pairwise_eq_result.try_bool(db) {
+                let inferred_truthiness = pairwise_eq_result.try_bool(db).unwrap_or_else(|err| {
                     // TODO: We should, whenever possible, pass the range of the left and right elements
                     //   instead of the range of the whole tuple.
                     err.report_diagnostic(context, range);
-                }
+                    Truthiness::Ambiguous
+                });
 
-                let eq_truthiness = tuple_element_equality_truthiness(db, l_ty, r_ty);
+                let eq_truthiness = equality.element_truthiness(l_ty, r_ty, inferred_truthiness);
 
                 match eq_truthiness {
                     // - AlwaysTrue : Continue to the next pair for lexicographic comparison

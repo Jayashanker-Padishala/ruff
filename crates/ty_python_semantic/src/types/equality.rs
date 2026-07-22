@@ -259,17 +259,33 @@ pub(super) fn inequality_truthiness<'db>(
     comparison_truthiness(db, left, right, ComparisonOperator::Inequality)
 }
 
-/// Return the truthiness of an equality comparison between two tuple elements.
-///
-/// Tuple comparisons check element identity before calling `__eq__`, so a definite element result
-/// is useful only when it remains valid in the presence of that identity shortcut.
-pub(super) fn tuple_element_equality_truthiness<'db>(
-    db: &'db dyn Db,
-    left: Type<'db>,
-    right: Type<'db>,
-) -> Truthiness {
-    let mut evaluator = ComparisonEvaluator::for_truthiness(db);
-    evaluate_tuple_element_equality(&mut evaluator, left, right)
+/// Evaluates tuple-element equality while reusing the active-comparison-set allocation across a
+/// tuple walk. The set only detects recursive comparisons; results are not cached between
+/// elements.
+pub(super) struct TupleEqualityEvaluator<'db> {
+    evaluator: ComparisonEvaluator<'db>,
+}
+
+impl<'db> TupleEqualityEvaluator<'db> {
+    pub(super) fn new(db: &'db dyn Db) -> Self {
+        Self {
+            evaluator: ComparisonEvaluator::for_truthiness(db),
+        }
+    }
+
+    pub(super) fn element_truthiness(
+        &mut self,
+        left: Type<'db>,
+        right: Type<'db>,
+        inferred_truthiness: Truthiness,
+    ) -> Truthiness {
+        // Identity can turn a false equality result true, but cannot turn a true result false.
+        if inferred_truthiness == Truthiness::AlwaysTrue {
+            return Truthiness::AlwaysTrue;
+        }
+
+        evaluate_tuple_element_equality(&mut self.evaluator, left, right)
+    }
 }
 
 fn comparison_truthiness<'db>(
@@ -1348,13 +1364,7 @@ fn evaluate_tuple_element_equality<'db>(
         ComparisonBranch::Positive,
         ComparisonOperator::Equality,
     ) {
-        ComparisonResult::AlwaysTrue
-            if [left, right]
-                .into_iter()
-                .all(|ty| ty.is_singleton(db) || has_reflexive_equality_semantics(db, ty)) =>
-        {
-            Truthiness::AlwaysTrue
-        }
+        ComparisonResult::AlwaysTrue => Truthiness::AlwaysTrue,
         // Known comparison semantics are reflexive, so a false result rules out shared runtime
         // identity. Static disjointness alone is insufficient because `NewType` and similar
         // wrappers can erase their distinction at runtime.
