@@ -720,6 +720,15 @@ def custom_equality(x: AlwaysEqual | Literal[1]):
 def empty_tuple(x: Payload | Literal["missing"], values: tuple[()]):
     if x in values:
         reveal_type(x)  # revealed: Never
+
+def incompatible_tuple_key(
+    key: tuple[str, bool, bool],
+    values: dict[tuple[str, bool], int],
+) -> int | None:
+    if key in values:
+        reveal_type(key)  # revealed: Never
+        return values[key]
+    return None
 ```
 
 ## Custom containment methods

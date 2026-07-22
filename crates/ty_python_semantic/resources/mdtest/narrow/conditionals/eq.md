@@ -1642,7 +1642,7 @@ We assume that tuple subclasses don't override `tuple.__eq__`, which only return
 tuples. So they are excluded from the narrowed type when comparing to non-tuple values.
 
 ```py
-from typing import Literal
+from typing import Literal, cast
 
 def _(x: Literal["a", "b"] | tuple[int, int]):
     if x == "a":
@@ -1659,6 +1659,15 @@ def _(x: Literal["a", "b"] | OpenTupleSubclass):
         reveal_type(x)  # revealed: Literal["a"]
     else:
         reveal_type(x)  # revealed: Literal["b"] | OpenTupleSubclass
+
+def inequality_else(value: str | tuple[str | None, str | None, str] | None) -> None:
+    if value == "files":
+        pass
+    elif value != "response":
+        return
+
+    reveal_type(value)  # revealed: Literal["files", "response"]
+    cast(Literal["files", "response"], value)  # error: [redundant-cast]
 ```
 
 Fixed-length tuples compare corresponding elements using identity before equality, so distinct
