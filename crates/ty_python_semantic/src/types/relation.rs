@@ -748,12 +748,6 @@ impl<'db> Type<'db> {
         )
     }
 
-    /// Return `true` if `self` and `other` cannot describe the same runtime object.
-    pub(crate) fn is_disjoint_from_for_identity(self, db: &'db dyn Db, other: Type<'db>) -> bool {
-        self.identity_comparison_type(db)
-            .is_disjoint_from(db, other.identity_comparison_type(db))
-    }
-
     pub(crate) fn when_disjoint_from<'c>(
         self,
         db: &'db dyn Db,
